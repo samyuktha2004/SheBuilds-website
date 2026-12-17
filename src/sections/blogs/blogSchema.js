@@ -58,37 +58,54 @@ const unquote = (value) => {
 
 const countWords = (text) => (text.match(/\S+/g) || []).length
 
-// Body text -> blocks: paragraphs (blank-line separated), "## " h2, "### " h3, "- " list items
+// Built-in covers in src/content/blogs/covers/, used when a post has no cover of its own
+// (drawn by scripts/make-blog-covers.mjs)
+export const CATEGORY_COVERS = {
+  Engineering: 'preset-laptop',
+  'AI & Data': 'preset-chart',
+  Design: 'preset-pencil',
+  'Marketing & Business': 'preset-podium',
+  'Career Growth': 'preset-plant',
+  'Work-Life Balance': 'preset-coffee',
+  'Community Stories': 'preset-shebuilds',
+}
+export const DEFAULT_COVER = 'preset-shebuilds'
+
+// Body text -> blocks: paragraphs (blank-line separated), "## " h2, "### " h3, "- " / "* " and "1. " lists,
+// "> " quotes and "---" dividers. Consecutive lines of the same kind join into one block.
 function toBlocks(body) {
   const blocks = []
-  let paragraph = []
-  let list = null
-
+  let open = null
   const flush = () => {
-    if (paragraph.length) blocks.push({ type: 'p', text: paragraph.join(' ') })
-    if (list) blocks.push({ type: 'ul', items: list })
-    paragraph = []
-    list = null
+    if (open) blocks.push(open)
+    open = null
+  }
+  const add = (type, text, isList = false) => {
+    if (open?.type !== type) {
+      flush()
+      open = isList ? { type, items: [] } : { type, text: '' }
+    }
+    if (isList) open.items.push(text)
+    else open.text = open.text ? `${open.text} ${text}` : text
   }
 
   for (const rawLine of body.split('\n')) {
     const line = rawLine.trim()
-    if (!line) {
+    let m
+    if (!line) flush()
+    else if (/^(-{3,}|\*{3,})$/.test(line)) {
       flush()
+      blocks.push({ type: 'hr' })
     } else if (line.startsWith('### ')) {
       flush()
       blocks.push({ type: 'h3', text: line.slice(4).trim() })
-    } else if (line.startsWith('## ')) {
+    } else if (line.startsWith('## ') || line.startsWith('# ')) {
       flush()
-      blocks.push({ type: 'h2', text: line.slice(3).trim() })
-    } else if (line.startsWith('- ')) {
-      if (paragraph.length) flush()
-      list = list || []
-      list.push(line.slice(2).trim())
-    } else {
-      if (list) flush()
-      paragraph.push(line)
-    }
+      blocks.push({ type: 'h2', text: line.replace(/^#+\s/, '').trim() })
+    } else if (line.startsWith('- ') || line.startsWith('* ')) add('ul', line.slice(2).trim(), true)
+    else if ((m = /^\d+[.)]\s+(.*)$/.exec(line))) add('ol', m[1].trim(), true)
+    else if (line.startsWith('>')) add('quote', line.slice(1).trim())
+    else add('p', line)
   }
   flush()
   return blocks
@@ -100,7 +117,7 @@ function toBlocks(body) {
  * Returns { post, errors, warnings }; post is null when there are errors.
  * Every message starts with the file name and names the field.
  */
-export function parsePost(fileName, raw, { categories = CATEGORIES, coverNames = [] } = {}) {
+export function parsePost(fileName, raw, { categories = CATEGORIES, coverNames = [], presetNames = [] } = {}) {
   const errors = []
   const warnings = []
   const fail = (msg) => errors.push(`${fileName}: ${msg}`)
@@ -178,11 +195,15 @@ export function parsePost(fileName, raw, { categories = CATEGORIES, coverNames =
 
   if (fields.readTime && !READ_TIME_RE.test(fields.readTime)) fail(`readTime "${fields.readTime}" must look like "6 min"`)
 
+  const isPreset = presetNames.includes(fields.cover)
   if (fields.cover) {
-    if (!coverNames.includes(fields.cover)) {
-      fail(`cover "${fields.cover}" was not found in src/content/blogs/images/ (use just the file name, e.g. "my-post.jpg")`)
+    if (!isPreset && !coverNames.includes(fields.cover)) {
+      fail(
+        `cover "${fields.cover}" was not found in src/content/blogs/images/ (use just the file name, e.g. "my-post.jpg"), ` +
+          `and is not a built-in cover (${presetNames.join(', ')})`,
+      )
     }
-    if (!fields.coverAlt) warn('"cover" is set without "coverAlt"; describe the image for screen reader users')
+    if (!isPreset && !fields.coverAlt) warn('"cover" is set without "coverAlt"; describe the image for screen reader users')
   } else if (fields.coverAlt) {
     warn('"coverAlt" is set but there is no "cover"; it will be ignored')
   }
@@ -199,9 +220,12 @@ export function parsePost(fileName, raw, { categories = CATEGORIES, coverNames =
   const wordCount = countWords(body)
   if (wordCount < MIN_WORDS) fail(`the story has ${wordCount} words; the minimum is ${MIN_WORDS}`)
   if (wordCount > MAX_WORDS) fail(`the story has ${wordCount} words; the maximum is ${MAX_WORDS}`)
-  if (/^\s*#\s/m.test(body)) warn('"# " headings are not supported in the story (the title is the main heading); use "## "')
+  if (/^\s*#\s/m.test(body)) warn('"# " headings show as "## " section headings (the title is the main heading); one that repeats the title is left out')
   if (/^\s*```/m.test(body)) warn('code blocks are not supported yet and will show as plain text')
   if (/!\[[^\]]*\]\(/.test(body)) warn('images inside the story are not supported yet and will show as plain text')
+  // GitHub's preview renders these, so a writer can't tell from it that the site won't
+  if (/^\s*\|?\s*:?-{3,}:?\s*\|/m.test(body)) warn('tables are not supported yet and will show as plain text; use a list instead')
+  if (/<\/?[a-z][a-z0-9]*(\s[^>]*)?>/i.test(body)) warn('HTML tags are not supported and will show as plain text; use the formatting in CONTRIBUTING.md')
 
   const readTime = fields.readTime || `${Math.max(1, Math.ceil(wordCount / WORDS_PER_MINUTE))} min`
 
@@ -218,6 +242,7 @@ export function parsePost(fileName, raw, { categories = CATEGORIES, coverNames =
     coverAlt: fields.coverAlt || null,
     placeholder,
     wordCount,
-    blocks: toBlocks(body),
+    // A "# Title" line that repeats the title would show it twice
+    blocks: toBlocks(body).filter((b, i) => !(i === 0 && b.type === 'h2' && b.text === fields.title)),
   })
 }
